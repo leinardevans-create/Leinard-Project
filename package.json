@@ -1,0 +1,9 @@
+{
+  "name": "leinard-hifi",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A ReChord-compatible add-on for openly licensed FLAC recordings from Internet Archive.",
+  "type": "module",
+  "scripts": { "start": "node src/server.js", "check": "node --check src/server.js" },
+  "engines": { "node": ">=20" }
+}

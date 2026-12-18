@@ -1,0 +1,19 @@
+{
+  "id": "leinard-hifi",
+  "name": "Leinard HiFi",
+  "version": "1.0.0",
+  "description": "Searches openly licensed Internet Archive recordings and prioritizes genuine FLAC files, including verified hi-res metadata when available.",
+  "resources": ["search", "stream"],
+  "settings": [{
+    "key": "quality",
+    "type": "select",
+    "label": "Audio quality",
+    "default": "HI_RES_LOSSLESS",
+    "options": [
+      { "value": "HI_RES_LOSSLESS", "label": "Hi-Res FLAC when verified, otherwise FLAC" },
+      { "value": "LOSSLESS", "label": "Lossless FLAC" }
+    ]
+  }],
+  "allowDownloads": true,
+  "checkValidLossless": false
+}
