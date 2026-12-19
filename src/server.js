@@ -1,10 +1,13 @@
+
 import http from "node:http";
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = "0.0.0.0";
 const IA = "https://archive.org";
+const VERSION = "2.0.0";
 const USER_AGENT =
-  "LeinardHiFi/1.0 (+https://github.com/leinardevans-create/Leinard-Project)";
+  "LeinardHiFi/2.0 (+https://github.com/leinardevans-create/Leinard-Project)";
+
 const LICENSES = [
   "creativecommons.org/publicdomain/zero",
   "creativecommons.org/licenses/by/",
@@ -29,19 +32,21 @@ function isAllowedLicense(value = "") {
 }
 
 function encodeId(identifier, filename) {
-  return Buffer.from(JSON.stringify({ identifier, filename })).toString(
-    "base64url"
-  );
+  return Buffer.from(JSON.stringify({ identifier, filename }))
+    .toString("base64url");
 }
 
 function decodeId(value) {
   try {
-    const parsed = JSON.parse(Buffer.from(value, "base64url").toString("utf8"));
+    const parsed = JSON.parse(
+      Buffer.from(value, "base64url").toString("utf8")
+    );
+
     if (
       typeof parsed.identifier !== "string" ||
       typeof parsed.filename !== "string"
-    )
-      return null;
+    ) return null;
+
     return parsed;
   } catch {
     return null;
@@ -50,94 +55,354 @@ function decodeId(value) {
 
 async function getJson(url) {
   const response = await fetch(url, {
-    headers: { "user-agent": USER_AGENT, accept: "application/json" },
-    signal: AbortSignal.timeout(12000),
+    headers: {
+      "user-agent": USER_AGENT,
+      accept: "application/json",
+    },
+    signal: AbortSignal.timeout(15000),
   });
-  if (!response.ok) throw new Error(`Upstream HTTP ${response.status}`);
+
+  if (!response.ok) {
+    throw new Error(`Internet Archive HTTP ${response.status}`);
+  }
+
   return response.json();
 }
 
-function durationSeconds(value) {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value !== "string") return undefined;
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? n : undefined;
-}
-
 function numeric(value) {
-  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return value;
+  }
+
   if (typeof value === "string") {
     const n = Number(value.replace(/[^0-9.]/g, ""));
     return Number.isFinite(n) && n > 0 ? n : undefined;
   }
+
   return undefined;
+}
+
+function durationSeconds(value) {
+  const n = numeric(value);
+  return n && n > 0 ? n : undefined;
 }
 
 function fileIsFlac(file) {
   return (
-    typeof file?.name === "string" && file.name.toLowerCase().endsWith(".flac")
+    typeof file?.name === "string" &&
+    file.name.toLowerCase().endsWith(".flac")
   );
 }
 
-function fileScore(file) {
-  const name = file.name.toLowerCase();
-  const size = numeric(file.size) || 0;
-  return (/(24.?bit|96.?khz|192.?khz)/.test(name) ? 100000000000 : 0) + size;
-}
-
-async function getFlacItem(identifier) {
-  const meta = await getJson(
-    `${IA}/metadata/${encodeURIComponent(identifier)}`
-  );
-  const metadata = meta.metadata || {};
-  const license = metadata.licenseurl || metadata.license || "";
-  if (!isAllowedLicense(license)) return null;
-
-  const files = Array.isArray(meta.files) ? meta.files.filter(fileIsFlac) : [];
-  if (!files.length) return null;
-  files.sort((a, b) => fileScore(b) - fileScore(a));
-  const file = files[0];
-  const filename = file.name;
-  const url = `${IA}/download/${encodeURIComponent(identifier)}/${filename
-    .split("/")
-    .map(encodeURIComponent)
-    .join("/")}`;
-
+function fileQuality(file, metadata) {
   const bitDepth = numeric(
-    file.bitdepth ?? metadata.bitdepth ?? metadata.bit_depth
+    file.bitdepth ??
+    metadata.bitdepth ??
+    metadata.bit_depth
   );
+
   const sampleRate = numeric(
     file.samplerate ??
-      file.sample_rate ??
-      metadata.samplerate ??
-      metadata.sample_rate
+    file.sample_rate ??
+    metadata.samplerate ??
+    metadata.sample_rate
   );
-  const hiRes = Boolean(
-    (bitDepth && bitDepth > 16) || (sampleRate && sampleRate > 48000)
-  );
-  const title = String(metadata.title || filename.replace(/\.flac$/i, ""));
-  const artist = String(
-    metadata.creator || metadata.artist || "Internet Archive contributor"
-  );
-  const duration = durationSeconds(file.length ?? metadata.runtime);
 
   return {
-    id: encodeId(identifier, filename),
-    title,
-    artist,
-    album: String(metadata.album || ""),
-    duration,
-    artworkURL: `${IA}/services/img/${encodeURIComponent(identifier)}`,
-    format: "flac",
-    audioQuality: hiRes ? "HI_RES_LOSSLESS" : "LOSSLESS",
-    streamURL: url,
-    _sampleRate: sampleRate,
-    _bitDepth: bitDepth,
+    bitDepth,
+    sampleRate,
+    hiRes: Boolean(
+      (bitDepth && bitDepth > 16) ||
+      (sampleRate && sampleRate > 48000)
+    ),
   };
 }
 
+function fileScore(file, metadata) {
+  const quality = fileQuality(file, metadata);
+  const name = file.name.toLowerCase();
+  const size = numeric(file.size) || 0;
+
+  let score = size;
+
+  if (quality.hiRes) score += 1000000000000;
+  if (quality.bitDepth >= 24) score += 500000000000;
+  if (quality.sampleRate >= 96000) score += 250000000000;
+  if (/(24.?bit|96.?khz|192.?khz)/.test(name)) {
+    score += 100000000000;
+  }
+
+  return score;
+}
+
+function downloadUrl(identifier, filename) {
+  return `${IA}/download/${encodeURIComponent(identifier)}/${filename
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;
+}
+
+async function getFlacItem(identifier) {
+  if (!identifier) return null;
+
+  const meta = await getJson(
+    `${IA}/metadata/${encodeURIComponent(identifier)}`
+  );
+
+  const metadata = meta.metadata || {};
+  const license = metadata.licenseurl || metadata.license || "";
+
+  if (!isAllowedLicense(license)) return null;
+
+  const files = Array.isArray(meta.files)
+    ? meta.files.filter(fileIsFlac)
+    : [];
+
+  if (!files.length) return null;
+
+  files.sort(
+    (a, b) => fileScore(b, metadata) - fileScore(a, metadata)
+  );
+
+  const file = files[0];
+  const filename = file.name;
+  const quality = fileQuality(file, metadata);
+
+  return {
+    id: encodeId(identifier, filename),
+    title: String(
+      metadata.title || filename.replace(/\.flac$/i, "")
+    ),
+    artist: String(
+      metadata.creator ||
+      metadata.artist ||
+      "Internet Archive contributor"
+    ),
+    album: String(metadata.album || ""),
+    duration: durationSeconds(file.length ?? metadata.runtime),
+    artworkURL: `${IA}/services/img/${encodeURIComponent(identifier)}`,
+    format: "flac",
+    audioQuality: quality.hiRes
+      ? "HI_RES_LOSSLESS"
+      : "LOSSLESS",
+    streamURL: downloadUrl(identifier, filename),
+    _sampleRate: quality.sampleRate,
+    _bitDepth: quality.bitDepth,
+  };
+}
+
+function cleanQuery(query) {
+  return String(query || "")
+    .trim()
+    .slice(0, 180)
+    .replace(/[+\-!(){}\[\]^"~*?:\\/]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function searchArchive(query, page) {
+  const params = new URLSearchParams({
+    q: `(${query}) AND mediatype:audio`,
+    fl: "identifier,title,creator,licenseurl",
+    rows: "100",
+    page: String(page),
+    output: "json",
+    sort: "downloads desc",
+  });
+
+  const result = await getJson(
+    `${IA}/advancedsearch.php?${params.toString()}`
+  );
+
+  return result?.response?.docs || [];
+}
+
+async function mapWithConcurrency(items, limit, callback) {
+  const results = new Array(items.length);
+  let next = 0;
+
+  async function worker() {
+    while (true) {
+      const index = next++;
+
+      if (index >= items.length) return;
+
+      try {
+        results[index] = await callback(items[index]);
+      } catch {
+        results[index] = null;
+      }
+    }
+  }
+
+  await Promise.all(
+    Array.from(
+      { length: Math.min(limit, items.length) },
+      () => worker()
+    )
+  );
+
+  return results;
+}
+
 async function search(query) {
-  const clean = query.trim().slice(0, 180);
+  const clean = cleanQuery(query);
+
   if (!clean) return [];
-  const lucene = `(${clean.replace(
-    /[+\-!(){}\[\]^"~*?:\\/]/g, " " )}) AND mediatype:audio`; const params = new URLSearchParams({ q: lucene, fl: "identifier,title,creator,licenseurl", rows: "100", page: "1", output: "json", sort: "downloads desc", }); const result = await getJson(`${IA}/advancedsearch.php?${params.toString()}`); const docs = result?.response?.docs || []; const settled = await Promise.allSettled( docs.map((doc) => getFlacItem(doc.identifier)) ); return settled .filter((item) => item.status === "fulfilled" && item.value) .map((item) => item.value) .slice(0, 12) .map(({ _sampleRate, _bitDepth, ...track }) => track); } const server = http.createServer(async (req, res) => { const url = new URL( req.url || "/", `http://${req.headers.host || "localhost"}` ); try { if (req.method === "OPTIONS") { res.writeHead(204, { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, OPTIONS", "access-control-allow-headers": "Content-Type", }); return res.end(); } if (req.method !== "GET") return json(res, 405, { error: "Method not allowed" }); if (url.pathname === "/health") { return json(res, 200, { ok: true, service: "Leinard HiFi", version: "1.0.0", }); } if (url.pathname === "/manifest.json") { return json(res, 200, { id: "leinard-hifi", name: "Leinard HiFi", version: "1.0.0", description: "Openly licensed FLAC search; verified hi-res metadata is preferred when available.", resources: ["search", "stream"], settings: [ { key: "quality", type: "select", label: "Audio quality", default: "HI_RES_LOSSLESS", options: [ { value: "HI_RES_LOSSLESS", label: "Hi-Res FLAC when verified, otherwise FLAC", }, { value: "LOSSLESS", label: "Lossless FLAC" }, ], }, ], allowDownloads: true, checkValidLossless: false, }); } if (url.pathname === "/search") { const tracks = await search(url.searchParams.get("q") || ""); return json(res, 200, { tracks }); } if (url.pathname.startsWith("/stream/")) { const id = decodeURIComponent(url.pathname.slice("/stream/".length)); const parsed = decodeId(id); if (!parsed) return json(res, 400, { error: "Invalid track id" }); const item = await getFlacItem(parsed.identifier); if (!item || item.id !== id) return json(res, 404, { error: "No openly licensed FLAC stream found", }); return json(res, 200, { url: item.streamURL, format: "flac", quality: item.audioQuality, codec: "flac", container: "flac", sampleRate: item._sampleRate, bitDepth: item._bitDepth, encrypted: false, }); } return json(res, 404, { error: "Not found" }); } catch (error) { console.error(error); return json(res, 502, { error: "The upstream catalogue is temporarily unavailable", }); } }); server.listen(PORT, HOST, () => { console.log(`Leinard HiFi listening on ${HOST}:${PORT}`); });
+
+  const pages = await Promise.allSettled([
+    searchArchive(clean, 1),
+    searchArchive(clean, 2),
+  ]);
+
+  const docs = pages
+    .filter((page) => page.status === "fulfilled")
+    .flatMap((page) => page.value);
+
+  const identifiers = [
+    ...new Set(
+      docs
+        .map((doc) => doc.identifier)
+        .filter(Boolean)
+    ),
+  ];
+
+  const results = await mapWithConcurrency(
+    identifiers,
+    8,
+    (identifier) => getFlacItem(identifier)
+  );
+
+  return results
+    .filter(Boolean)
+    .sort((a, b) => {
+      if (a.audioQuality !== b.audioQuality) {
+        return a.audioQuality === "HI_RES_LOSSLESS" ? -1 : 1;
+      }
+
+      return (b.duration || 0) - (a.duration || 0);
+    })
+    .slice(0, 30)
+    .map(({ _sampleRate, _bitDepth, ...track }) => track);
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(
+    req.url || "/",
+    `http://${req.headers.host || "localhost"}`
+  );
+
+  try {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "GET, OPTIONS",
+        "access-control-allow-headers": "Content-Type",
+      });
+
+      return res.end();
+    }
+
+    if (req.method !== "GET") {
+      return json(res, 405, {
+        error: "Method not allowed",
+      });
+    }
+
+    if (url.pathname === "/health") {
+      return json(res, 200, {
+        ok: true,
+        service: "Leinard HiFi",
+        version: VERSION,
+      });
+    }
+
+    if (url.pathname === "/manifest.json") {
+      return json(res, 200, {
+        id: "leinard-hifi",
+        name: "Leinard HiFi",
+        version: VERSION,
+        description:
+          "Expanded openly licensed FLAC search with verified Hi-Res priority.",
+        resources: ["search", "stream"],
+        settings: [
+          {
+            key: "quality",
+            type: "select",
+            label: "Audio quality",
+            default: "HI_RES_LOSSLESS",
+            options: [
+              {
+                value: "HI_RES_LOSSLESS",
+                label: "Hi-Res FLAC when verified, otherwise FLAC",
+              },
+              {
+                value: "LOSSLESS",
+                label: "Lossless FLAC",
+              },
+            ],
+          },
+        ],
+        allowDownloads: true,
+        checkValidLossless: false,
+      });
+    }
+
+    if (url.pathname === "/search") {
+      const tracks = await search(
+        url.searchParams.get("q") || ""
+      );
+
+      return json(res, 200, { tracks });
+    }
+
+    if (url.pathname.startsWith("/stream/")) {
+      const id = decodeURIComponent(
+        url.pathname.slice("/stream/".length)
+      );
+
+      const parsed = decodeId(id);
+
+      if (!parsed) {
+        return json(res, 400, {
+          error: "Invalid track id",
+        });
+      }
+
+      const item = await getFlacItem(parsed.identifier);
+
+      if (!item || item.id !== id) {
+        return json(res, 404, {
+          error: "No openly licensed FLAC stream found",
+        });
+      }
+
+      return json(res, 200, {
+        url: item.streamURL,
+        format: "flac",
+        quality: item.audioQuality,
+        codec: "flac",
+        container: "flac",
+        sampleRate: item._sampleRate,
+        bitDepth: item._bitDepth,
+        encrypted: false,
+      });
+    }
+
+    return json(res, 404, {
+      error: "Not found",
+    });
+  } catch (error) {
+    console.error(error);
+
+    return json(res, 502, {
+      error: "The upstream catalogue is temporarily unavailable",
+    });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(
+    `Leinard HiFi ${VERSION} listening on ${HOST}:${PORT}`
+  );
+});
