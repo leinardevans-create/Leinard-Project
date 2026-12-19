@@ -4,10 +4,10 @@ import http from "node:http";
 const PORT = Number(process.env.PORT || 3000);
 const HOST = "0.0.0.0";
 const IA = "https://archive.org";
-const VERSION = "2.3.0";
+const VERSION = "2.4.0";
 
 const USER_AGENT =
-  "LeinardHiFi/2.3 (+https://github.com/leinardevans-create/Leinard-Project)";
+  "LeinardHiFi/2.4 (+https://github.com/leinardevans-create/Leinard-Project)";
 
 const LICENSES = [
   "creativecommons.org/publicdomain/zero",
@@ -198,6 +198,7 @@ function scoreArchiveDoc(doc, query) {
   const q = normalizeText(query);
   const title = normalizeText(doc.title);
   const creator = normalizeText(doc.creator);
+  const album = normalizeText(doc.album);
   const subject = normalizeText(
     Array.isArray(doc.subject)
       ? doc.subject.join(" ")
@@ -214,6 +215,9 @@ function scoreArchiveDoc(doc, query) {
   if (title === q) score += 11;
   else if (title.includes(q)) score += 9;
 
+  if (album === q) score += 10;
+  else if (album.includes(q)) score += 8;
+
   const tokens = q.split(" ").filter(Boolean);
 
   if (tokens.length) {
@@ -225,12 +229,17 @@ function scoreArchiveDoc(doc, query) {
       (token) => title.includes(token)
     ).length;
 
+    const albumMatches = tokens.filter(
+      (token) => album.includes(token)
+    ).length;
+
     const subjectMatches = tokens.filter(
       (token) => subject.includes(token)
     ).length;
 
     score += (creatorMatches / tokens.length) * 5;
     score += (titleMatches / tokens.length) * 3;
+    score += (albumMatches / tokens.length) * 2.5;
     score += (subjectMatches / tokens.length) * 1.5;
   }
 
@@ -240,7 +249,7 @@ function scoreArchiveDoc(doc, query) {
 async function searchArchive(expression, page = 1) {
   const params = new URLSearchParams({
     q: `(${expression}) AND mediatype:audio`,
-    fl: "identifier,title,creator,subject,licenseurl",
+    fl: "identifier,title,creator,album,subject,licenseurl",
     rows: "75",
     page: String(page),
     output: "json",
@@ -328,13 +337,20 @@ async function search(query) {
     ...new Set([phrase, allWords, titleWords, creatorWords])
   ];
 
-  const settled = await Promise.allSettled(
-    expressions.map((expression) => searchArchive(expression, 1))
+  // Search two pages per query, with bounded concurrency.
+  const searchJobs = expressions.flatMap((expression) =>
+    [1, 2].map((page) => ({ expression, page }))
   );
 
-  const docs = settled
-    .filter((item) => item.status === "fulfilled")
-    .flatMap((item) => item.value);
+  const pageResults = await mapWithConcurrency(
+    searchJobs,
+    3,
+    ({ expression, page }) => searchArchive(expression, page)
+  );
+
+  const docs = pageResults.flatMap((items) =>
+    Array.isArray(items) ? items : []
+  );
 
   if (!docs.length) {
     throw new Error("Internet Archive returned no search data");
@@ -358,11 +374,11 @@ async function search(query) {
       item.score >= (tokens.length > 1 ? 1.2 : 1.5)
     )
     .sort((a, b) => b.score - a.score)
-    .slice(0, 45);
+    .slice(0, 60);
 
   const results = await mapWithConcurrency(
     rankedDocs,
-    5,
+    4,
     async ({ doc, score }) => {
       const track = await getFlacItem(doc.identifier);
       return track ? { ...track, _searchScore: score } : null;
@@ -434,7 +450,7 @@ const server = http.createServer(async (req, res) => {
         name: "Leinard HiFi",
         version: VERSION,
         description:
-          "Improved multi-pass search for openly licensed FLAC across artists, titles, albums and subjects, with verified Hi-Res priority.",
+          "Deeper paginated multi-pass search for openly licensed FLAC across artists, titles, albums and subjects, with verified Hi-Res priority.",
         resources: ["search", "stream"],
         settings: [
           {
