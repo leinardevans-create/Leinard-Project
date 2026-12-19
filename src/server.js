@@ -5,10 +5,10 @@ const PORT = Number(process.env.PORT || 3000);
 const HOST = "0.0.0.0";
 const IA = "https://archive.org";
 const JAMENDO_API = "https://api.jamendo.com/v3.0";
-const VERSION = "2.6.0";
+const VERSION = "2.7.0";
 
 const USER_AGENT =
-  "LeinardHiFi/2.6 (+https://github.com/leinardevans-create/Leinard-Project)";
+  "LeinardHiFi/2.7 (+https://github.com/leinardevans-create/Leinard-Project)";
 
 const ALLOWED_LICENSES = [
   "creativecommons.org/publicdomain/zero",
@@ -102,6 +102,73 @@ function durationSeconds(value) {
   return numberValue(value);
 }
 
+/* TRACK CLASSIFICATION */
+
+function classifyTrack({
+  title = "",
+  artist = "",
+  album = "",
+  filename = "",
+  identifier = "",
+  query = "",
+}) {
+  const searchable = normalizeText(
+    `${title} ${album} ${filename} ${identifier}`
+  );
+
+  const queryTokens = normalizeText(query)
+    .split(" ")
+    .filter(Boolean);
+
+  const artistTokens = normalizeText(artist)
+    .split(" ")
+    .filter(Boolean);
+
+  const titleTokens = normalizeText(title)
+    .split(" ")
+    .filter(Boolean);
+
+  const artistMatch =
+    queryTokens.length > 0 &&
+    queryTokens.every((token) => artistTokens.includes(token));
+
+  const titleMatch =
+    queryTokens.length > 0 &&
+    queryTokens.every((token) => titleTokens.includes(token));
+
+  let recordingType = "track";
+
+  if (
+    /\b(multitrack|multitracks|stems?|vocal[0-9]*|isolated vocals?|acapella stems?)\b/.test(searchable)
+  ) {
+    recordingType = "stems";
+  } else if (
+    /\b(live|concert|festival|glastonbury|bbc recording|live from)\b/.test(searchable)
+  ) {
+    recordingType = "live";
+  } else if (
+    /\b(type beat|instrumental|karaoke|backing track|no vocals|beat)\b/.test(searchable)
+  ) {
+    recordingType = "instrumental";
+  }
+
+  let matchType = "metadata";
+
+  if (artistMatch) {
+    matchType = "artist";
+  } else if (titleMatch) {
+    matchType = "title";
+  }
+
+  return {
+    recordingType,
+    matchType,
+    artistMatch,
+  };
+}
+
+/* AUDIO QUALITY */
+
 function getQuality(file, metadata) {
   const bitDepth = numberValue(
     file.bitdepth ?? metadata.bitdepth ?? metadata.bit_depth
@@ -135,7 +202,7 @@ function archiveDownloadUrl(identifier, filename) {
 
 /* INTERNET ARCHIVE */
 
-async function getArchiveTrack(identifier) {
+async function getArchiveTrack(identifier, query = "") {
   if (!identifier) return null;
 
   const metadataResponse = await getJson(
@@ -167,26 +234,41 @@ async function getArchiveTrack(identifier) {
   const quality = getQuality(file, metadata);
   const filename = file.name;
 
+  const title = String(
+    metadata.title || filename.replace(/\.flac$/i, "")
+  );
+
+  const artist = String(
+    metadata.creator ||
+    metadata.artist ||
+    "Internet Archive contributor"
+  );
+
+  const album = String(metadata.album || "");
+
+  const classification = classifyTrack({
+    title,
+    artist,
+    album,
+    filename,
+    identifier,
+    query,
+  });
+
   return {
     id: encodeId(identifier, filename),
-    title: String(
-      metadata.title || filename.replace(/\.flac$/i, "")
-    ),
-    artist: String(
-      metadata.creator ||
-      metadata.artist ||
-      "Internet Archive contributor"
-    ),
-    album: String(metadata.album || ""),
+    title,
+    artist,
+    album,
     duration: durationSeconds(file.length ?? metadata.runtime),
-    artworkURL:
-      `${IA}/services/img/${encodeURIComponent(identifier)}`,
+    artworkURL: `${IA}/services/img/${encodeURIComponent(identifier)}`,
     format: "flac",
     audioQuality: quality.hiRes
       ? "HI_RES_LOSSLESS"
       : "LOSSLESS",
     streamURL: archiveDownloadUrl(identifier, filename),
     source: "Internet Archive",
+    ...classification,
     _sampleRate: quality.sampleRate,
     _bitDepth: quality.bitDepth,
   };
@@ -202,8 +284,10 @@ function scoreArchive(doc, query) {
   if (!tokens.length) return 0;
 
   const searchable = `${title} ${artist} ${album}`;
+  const words = searchable.split(" ");
+
   const matches = tokens.filter((token) =>
-    searchable.split(" ").includes(token)
+    words.includes(token)
   ).length;
 
   if (matches !== tokens.length) return 0;
@@ -222,6 +306,7 @@ function scoreArchive(doc, query) {
 async function searchArchive(query) {
   const safe = cleanQuery(query);
   const tokens = safe.split(" ").filter(Boolean);
+
   if (!tokens.length) return [];
 
   const expressions = [
@@ -246,6 +331,7 @@ async function searchArchive(query) {
   });
 
   const pages = await Promise.allSettled(requests);
+
   const docs = pages
     .filter((item) => item.status === "fulfilled")
     .flatMap((item) => item.value);
@@ -259,6 +345,7 @@ async function searchArchive(query) {
     if (!score) continue;
 
     const previous = unique.get(doc.identifier);
+
     if (!previous || score > previous.score) {
       unique.set(doc.identifier, { doc, score });
     }
@@ -271,8 +358,11 @@ async function searchArchive(query) {
   const tracks = await Promise.all(
     ranked.map(async ({ doc, score }) => {
       try {
-        const track = await getArchiveTrack(doc.identifier);
-        return track ? { ...track, _score: score } : null;
+        const track = await getArchiveTrack(doc.identifier, safe);
+
+        return track
+          ? { ...track, _score: score }
+          : null;
       } catch {
         return null;
       }
@@ -289,6 +379,7 @@ async function searchArchive(query) {
 
 async function searchJamendo(query) {
   const clientId = process.env.JAMENDO_CLIENT_ID;
+
   if (!clientId || !query) return [];
 
   const params = new URLSearchParams({
@@ -349,18 +440,30 @@ async function searchJamendo(query) {
     .filter(Boolean)
     .sort((a, b) => b.score - a.score);
 
-  return ranked.map(({ track }) => ({
-    id: encodeId(`jamendo:${track.id}`, "track.flac"),
-    title: String(track.name || "Untitled"),
-    artist: String(track.artist_name || "Unknown artist"),
-    album: String(track.album_name || ""),
-    duration: durationSeconds(track.duration),
-    artworkURL: String(track.album_image || track.image || ""),
-    format: "flac",
-    audioQuality: "LOSSLESS",
-    streamURL: String(track.audio),
-    source: "Jamendo",
-  }));
+  return ranked.map(({ track }) => {
+    const title = String(track.name || "Untitled");
+    const artist = String(track.artist_name || "Unknown artist");
+    const album = String(track.album_name || "");
+
+    return {
+      id: encodeId(`jamendo:${track.id}`, "track.flac"),
+      title,
+      artist,
+      album,
+      duration: durationSeconds(track.duration),
+      artworkURL: String(track.album_image || track.image || ""),
+      format: "flac",
+      audioQuality: "LOSSLESS",
+      streamURL: String(track.audio),
+      source: "Jamendo",
+      ...classifyTrack({
+        title,
+        artist,
+        album,
+        query,
+      }),
+    };
+  });
 }
 
 async function getJamendoStream(trackId) {
@@ -382,6 +485,7 @@ async function getJamendoStream(trackId) {
   );
 
   const track = response?.results?.[0];
+
   if (!track?.audio) return null;
 
   return {
@@ -398,6 +502,7 @@ async function getJamendoStream(trackId) {
 
 async function search(query) {
   const clean = cleanQuery(query);
+
   if (!clean) return [];
 
   const key = normalizeText(clean);
@@ -439,6 +544,7 @@ async function search(query) {
       );
 
       if (seen.has(identity)) return false;
+
       seen.add(identity);
       return true;
     })
@@ -472,11 +578,14 @@ const server = http.createServer(async (req, res) => {
         "access-control-allow-methods": "GET, OPTIONS",
         "access-control-allow-headers": "Content-Type",
       });
+
       return res.end();
     }
 
     if (req.method !== "GET") {
-      return json(res, 405, { error: "Method not allowed" });
+      return json(res, 405, {
+        error: "Method not allowed",
+      });
     }
 
     if (url.pathname === "/health") {
@@ -532,7 +641,9 @@ const server = http.createServer(async (req, res) => {
       const parsed = decodeId(decodeURIComponent(encoded));
 
       if (!parsed) {
-        return json(res, 400, { error: "Invalid track id" });
+        return json(res, 400, {
+          error: "Invalid track id",
+        });
       }
 
       if (parsed.identifier.startsWith("jamendo:")) {
@@ -569,7 +680,9 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    return json(res, 404, { error: "Not found" });
+    return json(res, 404, {
+      error: "Not found",
+    });
   } catch (error) {
     console.error(error);
 
