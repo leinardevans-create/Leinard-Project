@@ -4,10 +4,10 @@ import http from "node:http";
 const PORT = Number(process.env.PORT || 3000);
 const HOST = "0.0.0.0";
 const IA = "https://archive.org";
-const VERSION = "2.1.0";
+const VERSION = "2.2.0";
 
 const USER_AGENT =
-  "LeinardHiFi/2.1 (+https://github.com/leinardevans-create/Leinard-Project)";
+  "LeinardHiFi/2.2 (+https://github.com/leinardevans-create/Leinard-Project)";
 
 const LICENSES = [
   "creativecommons.org/publicdomain/zero",
@@ -42,12 +42,10 @@ function decodeId(value) {
     const parsed = JSON.parse(
       Buffer.from(value, "base64url").toString("utf8")
     );
-
     if (
       typeof parsed.identifier !== "string" ||
       typeof parsed.filename !== "string"
     ) return null;
-
     return parsed;
   } catch {
     return null;
@@ -62,11 +60,9 @@ async function getJson(url) {
     },
     signal: AbortSignal.timeout(15000),
   });
-
   if (!response.ok) {
     throw new Error(`Internet Archive HTTP ${response.status}`);
   }
-
   return response.json();
 }
 
@@ -74,12 +70,10 @@ function numeric(value) {
   if (typeof value === "number" && Number.isFinite(value)) {
     return value;
   }
-
   if (typeof value === "string") {
     const n = Number(value.replace(/[^0-9.]/g, ""));
     return Number.isFinite(n) && n > 0 ? n : undefined;
   }
-
   return undefined;
 }
 
@@ -89,19 +83,14 @@ function durationSeconds(value) {
 }
 
 function fileIsFlac(file) {
-  return (
-    typeof file?.name === "string" &&
-    file.name.toLowerCase().endsWith(".flac")
-  );
+  return typeof file?.name === "string" &&
+    file.name.toLowerCase().endsWith(".flac");
 }
 
 function fileQuality(file, metadata) {
   const bitDepth = numeric(
-    file.bitdepth ??
-    metadata.bitdepth ??
-    metadata.bit_depth
+    file.bitdepth ?? metadata.bitdepth ?? metadata.bit_depth
   );
-
   const sampleRate = numeric(
     file.samplerate ??
     file.sample_rate ??
@@ -125,14 +114,12 @@ function fileScore(file, metadata) {
   const size = numeric(file.size) || 0;
 
   let score = size;
-
   if (quality.hiRes) score += 1000000000000;
   if (quality.bitDepth >= 24) score += 500000000000;
   if (quality.sampleRate >= 96000) score += 250000000000;
   if (/(24.?bit|96.?khz|192.?khz)/.test(name)) {
     score += 100000000000;
   }
-
   return score;
 }
 
@@ -171,13 +158,9 @@ async function getFlacItem(identifier) {
 
   return {
     id: encodeId(identifier, filename),
-    title: String(
-      metadata.title || filename.replace(/\.flac$/i, "")
-    ),
+    title: String(metadata.title || filename.replace(/\.flac$/i, "")),
     artist: String(
-      metadata.creator ||
-      metadata.artist ||
-      "Internet Archive contributor"
+      metadata.creator || metadata.artist || "Internet Archive contributor"
     ),
     album: String(metadata.album || ""),
     duration: durationSeconds(file.length ?? metadata.runtime),
@@ -215,6 +198,11 @@ function scoreArchiveDoc(doc, query) {
   const q = normalizeText(query);
   const title = normalizeText(doc.title);
   const creator = normalizeText(doc.creator);
+  const subject = normalizeText(
+    Array.isArray(doc.subject)
+      ? doc.subject.join(" ")
+      : doc.subject
+  );
 
   if (!q) return 0;
 
@@ -237,21 +225,28 @@ function scoreArchiveDoc(doc, query) {
       (token) => title.includes(token)
     ).length;
 
+    const subjectMatches = tokens.filter(
+      (token) => subject.includes(token)
+    ).length;
+
     score += (creatorMatches / tokens.length) * 5;
     score += (titleMatches / tokens.length) * 3;
+    score += (subjectMatches / tokens.length) * 1.5;
   }
 
   return score;
 }
 
 async function searchArchive(query, page, field = "") {
-  const searchExpression = field
-    ? `${field}:(${query})`
-    : `(${query})`;
+  const searchExpression = field === "raw"
+    ? `(${query})`
+    : field
+      ? `${field}:(${query})`
+      : `(${query})`;
 
   const params = new URLSearchParams({
     q: `${searchExpression} AND mediatype:audio`,
-    fl: "identifier,title,creator,licenseurl",
+    fl: "identifier,title,creator,subject,licenseurl",
     rows: "100",
     page: String(page),
     output: "json",
@@ -272,7 +267,6 @@ async function mapWithConcurrency(items, limit, callback) {
   async function worker() {
     while (true) {
       const index = next++;
-
       if (index >= items.length) return;
 
       try {
@@ -295,15 +289,27 @@ async function mapWithConcurrency(items, limit, callback) {
 
 async function search(query) {
   const clean = cleanQuery(query);
-
   if (!clean) return [];
+
+  const tokens = clean.split(" ").filter(Boolean);
+  const broadTerms = tokens
+    .map((token) =>
+      `title:${token} OR creator:${token} OR subject:${token}`
+    )
+    .join(" OR ");
 
   const searches = await Promise.allSettled([
     searchArchive(clean, 1),
     searchArchive(clean, 2),
+    searchArchive(clean, 3),
     searchArchive(clean, 1, "creator"),
     searchArchive(clean, 2, "creator"),
     searchArchive(clean, 1, "title"),
+    searchArchive(clean, 2, "title"),
+    searchArchive(clean, 1, "subject"),
+    ...(broadTerms
+      ? [searchArchive(broadTerms, 1, "raw")]
+      : []),
   ]);
 
   const docs = searches
@@ -326,14 +332,13 @@ async function search(query) {
   const rankedDocs = [...bestDocs.values()]
     .filter((item) => item.score >= 2.5)
     .sort((a, b) => b.score - a.score)
-    .slice(0, 100);
+    .slice(0, 80);
 
   const results = await mapWithConcurrency(
     rankedDocs,
-    8,
+    12,
     async ({ doc, score }) => {
       const track = await getFlacItem(doc.identifier);
-
       if (!track) return null;
 
       return {
@@ -378,14 +383,11 @@ const server = http.createServer(async (req, res) => {
         "access-control-allow-methods": "GET, OPTIONS",
         "access-control-allow-headers": "Content-Type",
       });
-
       return res.end();
     }
 
     if (req.method !== "GET") {
-      return json(res, 405, {
-        error: "Method not allowed",
-      });
+      return json(res, 405, { error: "Method not allowed" });
     }
 
     if (url.pathname === "/health") {
@@ -402,7 +404,7 @@ const server = http.createServer(async (req, res) => {
         name: "Leinard HiFi",
         version: VERSION,
         description:
-          "Improved international artist and title search for openly licensed FLAC, with verified Hi-Res priority.",
+          "Expanded multi-pass artist, title and subject search for openly licensed FLAC, with verified Hi-Res priority.",
         resources: ["search", "stream"],
         settings: [
           {
@@ -431,7 +433,6 @@ const server = http.createServer(async (req, res) => {
       const tracks = await search(
         url.searchParams.get("q") || ""
       );
-
       return json(res, 200, { tracks });
     }
 
@@ -443,9 +444,7 @@ const server = http.createServer(async (req, res) => {
       const parsed = decodeId(id);
 
       if (!parsed) {
-        return json(res, 400, {
-          error: "Invalid track id",
-        });
+        return json(res, 400, { error: "Invalid track id" });
       }
 
       const item = await getFlacItem(parsed.identifier);
@@ -468,12 +467,9 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    return json(res, 404, {
-      error: "Not found",
-    });
+    return json(res, 404, { error: "Not found" });
   } catch (error) {
     console.error(error);
-
     return json(res, 502, {
       error: "The upstream catalogue is temporarily unavailable",
     });
