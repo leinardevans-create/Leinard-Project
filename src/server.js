@@ -4,9 +4,10 @@ import http from "node:http";
 const PORT = Number(process.env.PORT || 3000);
 const HOST = "0.0.0.0";
 const IA = "https://archive.org";
-const VERSION = "2.0.0";
+const VERSION = "2.1.0";
+
 const USER_AGENT =
-  "LeinardHiFi/2.0 (+https://github.com/leinardevans-create/Leinard-Project)";
+  "LeinardHiFi/2.1 (+https://github.com/leinardevans-create/Leinard-Project)";
 
 const LICENSES = [
   "creativecommons.org/publicdomain/zero",
@@ -200,9 +201,56 @@ function cleanQuery(query) {
     .trim();
 }
 
-async function searchArchive(query, page) {
+function normalizeText(value) {
+  return String(value || "")
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .replace(/\s+/g, " ");
+}
+
+function scoreArchiveDoc(doc, query) {
+  const q = normalizeText(query);
+  const title = normalizeText(doc.title);
+  const creator = normalizeText(doc.creator);
+
+  if (!q) return 0;
+
+  let score = 0;
+
+  if (creator === q) score += 15;
+  else if (creator.includes(q)) score += 12;
+
+  if (title === q) score += 11;
+  else if (title.includes(q)) score += 9;
+
+  const tokens = q.split(" ").filter(Boolean);
+
+  if (tokens.length) {
+    const creatorMatches = tokens.filter(
+      (token) => creator.includes(token)
+    ).length;
+
+    const titleMatches = tokens.filter(
+      (token) => title.includes(token)
+    ).length;
+
+    score += (creatorMatches / tokens.length) * 5;
+    score += (titleMatches / tokens.length) * 3;
+  }
+
+  return score;
+}
+
+async function searchArchive(query, page, field = "") {
+  const searchExpression = field
+    ? `${field}:(${query})`
+    : `(${query})`;
+
   const params = new URLSearchParams({
-    q: `(${query}) AND mediatype:audio`,
+    q: `${searchExpression} AND mediatype:audio`,
     fl: "identifier,title,creator,licenseurl",
     rows: "100",
     page: String(page),
@@ -250,32 +298,58 @@ async function search(query) {
 
   if (!clean) return [];
 
-  const pages = await Promise.allSettled([
+  const searches = await Promise.allSettled([
     searchArchive(clean, 1),
     searchArchive(clean, 2),
+    searchArchive(clean, 1, "creator"),
+    searchArchive(clean, 2, "creator"),
+    searchArchive(clean, 1, "title"),
   ]);
 
-  const docs = pages
-    .filter((page) => page.status === "fulfilled")
-    .flatMap((page) => page.value);
+  const docs = searches
+    .filter((result) => result.status === "fulfilled")
+    .flatMap((result) => result.value);
 
-  const identifiers = [
-    ...new Set(
-      docs
-        .map((doc) => doc.identifier)
-        .filter(Boolean)
-    ),
-  ];
+  const bestDocs = new Map();
+
+  for (const doc of docs) {
+    if (!doc.identifier) continue;
+
+    const score = scoreArchiveDoc(doc, clean);
+    const previous = bestDocs.get(doc.identifier);
+
+    if (!previous || score > previous.score) {
+      bestDocs.set(doc.identifier, { doc, score });
+    }
+  }
+
+  const rankedDocs = [...bestDocs.values()]
+    .filter((item) => item.score >= 2.5)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 100);
 
   const results = await mapWithConcurrency(
-    identifiers,
+    rankedDocs,
     8,
-    (identifier) => getFlacItem(identifier)
+    async ({ doc, score }) => {
+      const track = await getFlacItem(doc.identifier);
+
+      if (!track) return null;
+
+      return {
+        ...track,
+        _searchScore: score,
+      };
+    }
   );
 
   return results
     .filter(Boolean)
     .sort((a, b) => {
+      if (a._searchScore !== b._searchScore) {
+        return b._searchScore - a._searchScore;
+      }
+
       if (a.audioQuality !== b.audioQuality) {
         return a.audioQuality === "HI_RES_LOSSLESS" ? -1 : 1;
       }
@@ -283,7 +357,12 @@ async function search(query) {
       return (b.duration || 0) - (a.duration || 0);
     })
     .slice(0, 30)
-    .map(({ _sampleRate, _bitDepth, ...track }) => track);
+    .map(({
+      _sampleRate,
+      _bitDepth,
+      _searchScore,
+      ...track
+    }) => track);
 }
 
 const server = http.createServer(async (req, res) => {
@@ -323,7 +402,7 @@ const server = http.createServer(async (req, res) => {
         name: "Leinard HiFi",
         version: VERSION,
         description:
-          "Expanded openly licensed FLAC search with verified Hi-Res priority.",
+          "Improved international artist and title search for openly licensed FLAC, with verified Hi-Res priority.",
         resources: ["search", "stream"],
         settings: [
           {
