@@ -4,10 +4,10 @@ import http from "node:http";
 const PORT = Number(process.env.PORT || 3000);
 const HOST = "0.0.0.0";
 const IA = "https://archive.org";
-const VERSION = "2.2.0";
+const VERSION = "2.3.0";
 
 const USER_AGENT =
-  "LeinardHiFi/2.2 (+https://github.com/leinardevans-create/Leinard-Project)";
+  "LeinardHiFi/2.3 (+https://github.com/leinardevans-create/Leinard-Project)";
 
 const LICENSES = [
   "creativecommons.org/publicdomain/zero",
@@ -58,7 +58,7 @@ async function getJson(url) {
       "user-agent": USER_AGENT,
       accept: "application/json",
     },
-    signal: AbortSignal.timeout(15000),
+    signal: AbortSignal.timeout(10000),
   });
   if (!response.ok) {
     throw new Error(`Internet Archive HTTP ${response.status}`);
@@ -237,17 +237,11 @@ function scoreArchiveDoc(doc, query) {
   return score;
 }
 
-async function searchArchive(query, page, field = "") {
-  const searchExpression = field === "raw"
-    ? `(${query})`
-    : field
-      ? `${field}:(${query})`
-      : `(${query})`;
-
+async function searchArchive(expression, page = 1) {
   const params = new URLSearchParams({
-    q: `${searchExpression} AND mediatype:audio`,
+    q: `(${expression}) AND mediatype:audio`,
     fl: "identifier,title,creator,subject,licenseurl",
-    rows: "100",
+    rows: "75",
     page: String(page),
     output: "json",
     sort: "downloads desc",
@@ -287,34 +281,64 @@ async function mapWithConcurrency(items, limit, callback) {
   return results;
 }
 
+const searchCache = new Map();
+const SEARCH_CACHE_TTL = 2 * 60 * 1000;
+
+function luceneSafe(value) {
+  return String(value)
+    .replace(/[^a-zA-Z0-9 ]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 async function search(query) {
   const clean = cleanQuery(query);
   if (!clean) return [];
 
-  const tokens = clean.split(" ").filter(Boolean);
-  const broadTerms = tokens
+  const cacheKey = normalizeText(clean);
+  const cached = searchCache.get(cacheKey);
+
+  if (cached && Date.now() - cached.time < SEARCH_CACHE_TTL) {
+    return cached.tracks;
+  }
+
+  const safe = luceneSafe(clean);
+  const tokens = safe.split(" ").filter((token) => token.length > 1);
+
+  if (!tokens.length) return [];
+
+  const phrase =
+    `title:"${safe}" OR creator:"${safe}" OR subject:"${safe}"`;
+
+  const allWords = tokens
     .map((token) =>
       `title:${token} OR creator:${token} OR subject:${token}`
     )
     .join(" OR ");
 
-  const searches = await Promise.allSettled([
-    searchArchive(clean, 1),
-    searchArchive(clean, 2),
-    searchArchive(clean, 3),
-    searchArchive(clean, 1, "creator"),
-    searchArchive(clean, 2, "creator"),
-    searchArchive(clean, 1, "title"),
-    searchArchive(clean, 2, "title"),
-    searchArchive(clean, 1, "subject"),
-    ...(broadTerms
-      ? [searchArchive(broadTerms, 1, "raw")]
-      : []),
-  ]);
+  const titleWords = tokens
+    .map((token) => `title:${token}`)
+    .join(" AND ");
 
-  const docs = searches
-    .filter((result) => result.status === "fulfilled")
-    .flatMap((result) => result.value);
+  const creatorWords = tokens
+    .map((token) => `creator:${token}`)
+    .join(" AND ");
+
+  const expressions = [
+    ...new Set([phrase, allWords, titleWords, creatorWords])
+  ];
+
+  const settled = await Promise.allSettled(
+    expressions.map((expression) => searchArchive(expression, 1))
+  );
+
+  const docs = settled
+    .filter((item) => item.status === "fulfilled")
+    .flatMap((item) => item.value);
+
+  if (!docs.length) {
+    throw new Error("Internet Archive returned no search data");
+  }
 
   const bestDocs = new Map();
 
@@ -330,25 +354,22 @@ async function search(query) {
   }
 
   const rankedDocs = [...bestDocs.values()]
-    .filter((item) => item.score >= 2.5)
+    .filter((item) =>
+      item.score >= (tokens.length > 1 ? 1.2 : 1.5)
+    )
     .sort((a, b) => b.score - a.score)
-    .slice(0, 80);
+    .slice(0, 45);
 
   const results = await mapWithConcurrency(
     rankedDocs,
-    12,
+    5,
     async ({ doc, score }) => {
       const track = await getFlacItem(doc.identifier);
-      if (!track) return null;
-
-      return {
-        ...track,
-        _searchScore: score,
-      };
+      return track ? { ...track, _searchScore: score } : null;
     }
   );
 
-  return results
+  const tracks = results
     .filter(Boolean)
     .sort((a, b) => {
       if (a._searchScore !== b._searchScore) {
@@ -362,12 +383,19 @@ async function search(query) {
       return (b.duration || 0) - (a.duration || 0);
     })
     .slice(0, 30)
-    .map(({
-      _sampleRate,
-      _bitDepth,
-      _searchScore,
-      ...track
-    }) => track);
+    .map(({ _sampleRate, _bitDepth, _searchScore, ...track }) => track);
+
+  searchCache.set(cacheKey, {
+    time: Date.now(),
+    tracks,
+  });
+
+  if (searchCache.size > 150) {
+    const oldestKey = searchCache.keys().next().value;
+    if (oldestKey) searchCache.delete(oldestKey);
+  }
+
+  return tracks;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -387,7 +415,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method !== "GET") {
-      return json(res, 405, { error: "Method not allowed" });
+      return json(res, 405, {
+        error: "Method not allowed",
+      });
     }
 
     if (url.pathname === "/health") {
@@ -404,7 +434,7 @@ const server = http.createServer(async (req, res) => {
         name: "Leinard HiFi",
         version: VERSION,
         description:
-          "Expanded multi-pass artist, title and subject search for openly licensed FLAC, with verified Hi-Res priority.",
+          "Improved multi-pass search for openly licensed FLAC across artists, titles, albums and subjects, with verified Hi-Res priority.",
         resources: ["search", "stream"],
         settings: [
           {
@@ -433,6 +463,7 @@ const server = http.createServer(async (req, res) => {
       const tracks = await search(
         url.searchParams.get("q") || ""
       );
+
       return json(res, 200, { tracks });
     }
 
@@ -444,7 +475,9 @@ const server = http.createServer(async (req, res) => {
       const parsed = decodeId(id);
 
       if (!parsed) {
-        return json(res, 400, { error: "Invalid track id" });
+        return json(res, 400, {
+          error: "Invalid track id",
+        });
       }
 
       const item = await getFlacItem(parsed.identifier);
@@ -467,9 +500,12 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
-    return json(res, 404, { error: "Not found" });
+    return json(res, 404, {
+      error: "Not found",
+    });
   } catch (error) {
     console.error(error);
+
     return json(res, 502, {
       error: "The upstream catalogue is temporarily unavailable",
     });
