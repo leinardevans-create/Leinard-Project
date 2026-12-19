@@ -4,10 +4,11 @@ import http from "node:http";
 const PORT = Number(process.env.PORT || 3000);
 const HOST = "0.0.0.0";
 const IA = "https://archive.org";
-const VERSION = "2.4.0";
+const JAMENDO_API = "https://api.jamendo.com/v3.0";
+const VERSION = "2.5.0";
 
 const USER_AGENT =
-  "LeinardHiFi/2.4 (+https://github.com/leinardevans-create/Leinard-Project)";
+  "LeinardHiFi/2.5 (+https://github.com/leinardevans-create/Leinard-Project)";
 
 const LICENSES = [
   "creativecommons.org/publicdomain/zero",
@@ -42,10 +43,12 @@ function decodeId(value) {
     const parsed = JSON.parse(
       Buffer.from(value, "base64url").toString("utf8")
     );
+
     if (
       typeof parsed.identifier !== "string" ||
       typeof parsed.filename !== "string"
     ) return null;
+
     return parsed;
   } catch {
     return null;
@@ -58,11 +61,13 @@ async function getJson(url) {
       "user-agent": USER_AGENT,
       accept: "application/json",
     },
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(15000),
   });
+
   if (!response.ok) {
-    throw new Error(`Internet Archive HTTP ${response.status}`);
+    throw new Error(`Catalogue HTTP ${response.status}`);
   }
+
   return response.json();
 }
 
@@ -70,10 +75,12 @@ function numeric(value) {
   if (typeof value === "number" && Number.isFinite(value)) {
     return value;
   }
+
   if (typeof value === "string") {
     const n = Number(value.replace(/[^0-9.]/g, ""));
     return Number.isFinite(n) && n > 0 ? n : undefined;
   }
+
   return undefined;
 }
 
@@ -91,6 +98,7 @@ function fileQuality(file, metadata) {
   const bitDepth = numeric(
     file.bitdepth ?? metadata.bitdepth ?? metadata.bit_depth
   );
+
   const sampleRate = numeric(
     file.samplerate ??
     file.sample_rate ??
@@ -114,12 +122,15 @@ function fileScore(file, metadata) {
   const size = numeric(file.size) || 0;
 
   let score = size;
+
   if (quality.hiRes) score += 1000000000000;
   if (quality.bitDepth >= 24) score += 500000000000;
   if (quality.sampleRate >= 96000) score += 250000000000;
+
   if (/(24.?bit|96.?khz|192.?khz)/.test(name)) {
     score += 100000000000;
   }
+
   return score;
 }
 
@@ -263,6 +274,82 @@ async function searchArchive(expression, page = 1) {
   return result?.response?.docs || [];
 }
 
+/* JAMENDO SEARCH */
+
+async function searchJamendo(query) {
+  const clientId = process.env.JAMENDO_CLIENT_ID;
+
+  if (!clientId || !query) return [];
+
+  const params = new URLSearchParams({
+    client_id: clientId,
+    format: "json",
+    limit: "30",
+    search: query.slice(0, 180),
+    type: "single albumtrack",
+    audioformat: "flac",
+    audiodlformat: "flac",
+    include: "licenses",
+  });
+
+  const response = await getJson(
+    `${JAMENDO_API}/tracks/?${params.toString()}`
+  );
+
+  const items = Array.isArray(response?.results)
+    ? response.results
+    : [];
+
+  return items
+    .filter((track) => track && track.id && track.audio)
+    .map((track) => ({
+      id: encodeId(`jamendo:${track.id}`, "track.flac"),
+      title: String(track.name || "Untitled"),
+      artist: String(track.artist_name || "Unknown artist"),
+      album: String(track.album_name || ""),
+      duration: durationSeconds(track.duration),
+      artworkURL: String(track.album_image || track.image || ""),
+      format: "flac",
+      audioQuality: "LOSSLESS",
+      streamURL: String(track.audio),
+      source: "Jamendo",
+    }));
+}
+
+async function getJamendoStream(trackId) {
+  const clientId = process.env.JAMENDO_CLIENT_ID;
+
+  if (!clientId || !/^\d+$/.test(String(trackId))) {
+    return null;
+  }
+
+  const params = new URLSearchParams({
+    client_id: clientId,
+    format: "json",
+    id: String(trackId),
+    audioformat: "flac",
+  });
+
+  const response = await getJson(
+    `${JAMENDO_API}/tracks/?${params.toString()}`
+  );
+
+  const track = response?.results?.[0];
+
+  if (!track?.audio) return null;
+
+  return {
+    url: String(track.audio),
+    format: "flac",
+    quality: "LOSSLESS",
+    codec: "flac",
+    container: "flac",
+    encrypted: false,
+  };
+}
+
+/* SEARCH HELPERS */
+
 async function mapWithConcurrency(items, limit, callback) {
   const results = new Array(items.length);
   let next = 0;
@@ -270,6 +357,7 @@ async function mapWithConcurrency(items, limit, callback) {
   async function worker() {
     while (true) {
       const index = next++;
+
       if (index >= items.length) return;
 
       try {
@@ -302,6 +390,7 @@ function luceneSafe(value) {
 
 async function search(query) {
   const clean = cleanQuery(query);
+
   if (!clean) return [];
 
   const cacheKey = normalizeText(clean);
@@ -315,6 +404,8 @@ async function search(query) {
   const tokens = safe.split(" ").filter((token) => token.length > 1);
 
   if (!tokens.length) return [];
+
+  /* Internet Archive search */
 
   const phrase =
     `title:"${safe}" OR creator:"${safe}" OR subject:"${safe}"`;
@@ -334,10 +425,9 @@ async function search(query) {
     .join(" AND ");
 
   const expressions = [
-    ...new Set([phrase, allWords, titleWords, creatorWords])
+    ...new Set([phrase, allWords, titleWords, creatorWords]),
   ];
 
-  // Search two pages per query, with bounded concurrency.
   const searchJobs = expressions.flatMap((expression) =>
     [1, 2].map((page) => ({ expression, page }))
   );
@@ -351,10 +441,6 @@ async function search(query) {
   const docs = pageResults.flatMap((items) =>
     Array.isArray(items) ? items : []
   );
-
-  if (!docs.length) {
-    throw new Error("Internet Archive returned no search data");
-  }
 
   const bestDocs = new Map();
 
@@ -376,7 +462,7 @@ async function search(query) {
     .sort((a, b) => b.score - a.score)
     .slice(0, 60);
 
-  const results = await mapWithConcurrency(
+  const archiveResults = await mapWithConcurrency(
     rankedDocs,
     4,
     async ({ doc, score }) => {
@@ -385,7 +471,7 @@ async function search(query) {
     }
   );
 
-  const tracks = results
+  const archiveTracks = archiveResults
     .filter(Boolean)
     .sort((a, b) => {
       if (a._searchScore !== b._searchScore) {
@@ -398,8 +484,32 @@ async function search(query) {
 
       return (b.duration || 0) - (a.duration || 0);
     })
-    .slice(0, 30)
     .map(({ _sampleRate, _bitDepth, _searchScore, ...track }) => track);
+
+  /* Jamendo search - independent fallback */
+
+  let jamendoTracks = [];
+
+  try {
+    jamendoTracks = await searchJamendo(clean);
+  } catch (error) {
+    console.error("Jamendo search failed:", error.message);
+  }
+
+  /* Merge and remove duplicates */
+
+  const seen = new Set();
+
+  const tracks = [...jamendoTracks, ...archiveTracks]
+    .filter((track) => {
+      const key = normalizeText(`${track.artist} ${track.title}`);
+
+      if (seen.has(key)) return false;
+
+      seen.add(key);
+      return true;
+    })
+    .slice(0, 30);
 
   searchCache.set(cacheKey, {
     time: Date.now(),
@@ -408,11 +518,14 @@ async function search(query) {
 
   if (searchCache.size > 150) {
     const oldestKey = searchCache.keys().next().value;
+
     if (oldestKey) searchCache.delete(oldestKey);
   }
 
   return tracks;
 }
+
+/* HTTP SERVER */
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(
@@ -427,6 +540,7 @@ const server = http.createServer(async (req, res) => {
         "access-control-allow-methods": "GET, OPTIONS",
         "access-control-allow-headers": "Content-Type",
       });
+
       return res.end();
     }
 
@@ -441,6 +555,7 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         service: "Leinard HiFi",
         version: VERSION,
+        sources: ["Jamendo", "Internet Archive"],
       });
     }
 
@@ -450,7 +565,7 @@ const server = http.createServer(async (req, res) => {
         name: "Leinard HiFi",
         version: VERSION,
         description:
-          "Deeper paginated multi-pass search for openly licensed FLAC across artists, titles, albums and subjects, with verified Hi-Res priority.",
+          "Multi-source FLAC music search using Jamendo and openly licensed Internet Archive recordings.",
         resources: ["search", "stream"],
         settings: [
           {
@@ -495,6 +610,24 @@ const server = http.createServer(async (req, res) => {
           error: "Invalid track id",
         });
       }
+
+      /* Jamendo playback */
+
+      if (parsed.identifier.startsWith("jamendo:")) {
+        const jamendo = await getJamendoStream(
+          parsed.identifier.slice("jamendo:".length)
+        );
+
+        if (!jamendo) {
+          return json(res, 404, {
+            error: "Jamendo FLAC stream unavailable",
+          });
+        }
+
+        return json(res, 200, jamendo);
+      }
+
+      /* Internet Archive playback */
 
       const item = await getFlacItem(parsed.identifier);
 
